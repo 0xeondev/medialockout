@@ -1743,11 +1743,13 @@ async function apiHuman(env, n) {
 const text = (body, status = 200) =>
   new Response(body, { status, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=60' } });
 
-function robotsTxt() {
+function robotsTxt(url) {
   return text(
     [
       'User-agent: *',
       'Allow: /',
+      '',
+      'Sitemap: ' + url.origin + '/sitemap.xml',
       '',
       '# User-agent: human',
       '# Disallow:',
@@ -1844,6 +1846,16 @@ async function page(env, humanN, url) {
   return new Response(html, { status, headers });
 }
 
+// The pages this node wants found. Humans and nodes are reached from these, by link.
+function sitemapXml(env, url) {
+  const paths = ['/', ...(networkOn(env) ? ['/join'] : []), '/privacy'];
+  const body =
+    '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+    paths.map((p) => '  <url><loc>' + url.origin + p + '</loc></url>\n').join('') +
+    '</urlset>\n';
+  return new Response(body, { headers: { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' } });
+}
+
 const asset = (body, type) =>
   new Response(body, { headers: { 'content-type': type, 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff' } });
 
@@ -1927,7 +1939,8 @@ async function route(request, env, ctx) {
   if (path === '/' || path === '/index.html') return page(env, 0, url);
   if (path === '/protocol.css') return asset(ASSETS.css, 'text/css; charset=utf-8');
   if (path === '/protocol.js') return asset(ASSETS.js, 'text/javascript; charset=utf-8');
-  if (path === '/robots.txt') return robotsTxt();
+  if (path === '/robots.txt') return robotsTxt(url);
+  if (path === '/sitemap.xml') return sitemapXml(env, url);
   if (path === '/humans.txt') return humansTxt(env);
   if (path === '/privacy') return privacyPage();
   if (path === '/join' && networkOn(env)) return joinPage(env, url);
@@ -1944,15 +1957,32 @@ async function route(request, env, ctx) {
   return notFoundPage();
 }
 
+/* ---------- security headers ---------- */
+
+// Every answer asks for HTTPS only. Pages also refuse to be drawn inside another site's frame;
+// the files other sites load from here (the node line, the cards) are left loadable.
+function secured(response) {
+  const headers = new Headers(response.headers);
+  headers.set('strict-transport-security', 'max-age=31536000; includeSubDomains');
+  if (!headers.has('x-content-type-options')) headers.set('x-content-type-options', 'nosniff');
+  if ((headers.get('content-type') || '').startsWith('text/html')) {
+    headers.set('x-frame-options', 'DENY');
+    headers.set('content-security-policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+    headers.set('permissions-policy', 'camera=(), microphone=(), geolocation=()');
+    if (!headers.has('referrer-policy')) headers.set('referrer-policy', 'strict-origin-when-cross-origin');
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 export default {
   async fetch(request, env, ctx) {
     try {
-      return await route(request, env, ctx);
+      return secured(await route(request, env, ctx));
     } catch (error) {
       console.error('node 00 error:', error && error.stack ? error.stack : error);
       const path = new URL(request.url).pathname;
-      if (path.startsWith('/api/')) return fail(500, 'server', '503 service unavailable. the node did not answer.');
-      return new Response('503 service unavailable', { status: 503, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+      if (path.startsWith('/api/')) return secured(fail(500, 'server', '503 service unavailable. the node did not answer.'));
+      return secured(new Response('503 service unavailable', { status: 503, headers: { 'content-type': 'text/plain; charset=utf-8' } }));
     }
   },
 };
